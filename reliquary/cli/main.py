@@ -157,7 +157,7 @@ def setup_logging(level: str = "INFO"):
 
 
 @app.command()
-def mine(
+def orchestrate(
     use_drand: bool = typer.Option(True, help="Use drand for randomness"),
     network: str = typer.Option("finney", help="Bittensor network"),
     netuid: int = typer.Option(81, help="Subnet UID"),
@@ -167,7 +167,6 @@ def mine(
         os.getenv("BT_WALLET_PATH", ""),
         help="Optional wallet base path",
     ),
-    checkpoint: str = typer.Option(..., help="Model checkpoint path"),
     environments: str = typer.Option(
         os.getenv("RELIQUARY_ENVIRONMENTS", _DEFAULT_ENVS),
         help="Comma-separated environment names (env: RELIQUARY_ENVIRONMENTS)",
@@ -179,9 +178,17 @@ def mine(
             "Useful for local testing — e.g. http://127.0.0.1:8888"
         ),
     ),
+    worker_bind_host: str = typer.Option(
+        os.getenv("WORKER_BIND_HOST", "0.0.0.0"),
+        help="HTTP bind address for worker-facing API (env: WORKER_BIND_HOST)",
+    ),
+    worker_bind_port: int = typer.Option(
+        int(os.getenv("WORKER_BIND_PORT", "8899")),
+        help="HTTP listen port for worker-facing API (env: WORKER_BIND_PORT)",
+    ),
     log_level: str = typer.Option("INFO", help="Log level"),
 ):
-    """Run Reliquary miner."""
+    """Run Reliquary orchestrator (validator-facing miner + worker HTTP API)."""
     setup_logging(log_level)
     logger = logging.getLogger("reliquary.cli")
 
@@ -189,31 +196,32 @@ def mine(
     os.environ["NETUID"] = str(netuid)
 
     env_names = [n.strip() for n in environments.split(",") if n.strip()]
-    logger.info(
-        "Starting Reliquary miner (network=%s, netuid=%d, envs=%s)",
-        network, netuid, env_names,
-    )
+    # OpenCode is dropped from the orchestrator path.
+    env_names = [n for n in env_names if n != "opencodeinstruct"]
+    if not env_names:
+        raise typer.BadParameter(
+            "at least one non-opencode environment required "
+            "(opencodeinstruct is not supported by orchestrate)"
+        )
 
-    # Miners never grade (opencode reward is validator-authoritative), so this
-    # stays False; the gVisor grader runs on the validator only.
-    if _miner_requires_grader(env_names):
-        _ensure_grader_running()
-    elif "opencodeinstruct" in env_names:
-        logger.info("OpenCode miner: reward is validator-authoritative; skipping local grader launch.")
+    logger.info(
+        "Starting Reliquary orchestrator (network=%s, netuid=%d, envs=%s, "
+        "worker_http=%s:%d)",
+        network, netuid, env_names, worker_bind_host, worker_bind_port,
+    )
 
     async def _run():
         import bittensor as bt
-        import torch
-        from reliquary.constants import ATTN_IMPLEMENTATION
+        import uvicorn
+
         from reliquary.environment import load_environments
         from reliquary.infrastructure.chain import get_subtensor, get_metagraph, NETUID
-        from reliquary.miner.engine import MiningEngine
-        from reliquary.miner.submitter import discover_validator_url, get_window_state_v2
-        from reliquary.shared.modeling import (
-            MODEL_SNAPSHOT_ALLOW_PATTERNS,
-            load_text_generation_model,
-            load_tokenizer,
+        from reliquary.miner.engine import OrchestratorEngine
+        from reliquary.miner.submitter import (
+            SubmissionError,
+            discover_validator_url,
         )
+        from reliquary.miner.worker_server import create_worker_app
 
         wallet_kwargs = {"name": wallet_name, "hotkey": hotkey}
         if wallet_path:
@@ -221,92 +229,61 @@ def mine(
         wallet = bt.Wallet(**wallet_kwargs)
         subtensor = await get_subtensor()
 
-        # --- Resolve initial checkpoint from validator if available ---
-        initial_path = checkpoint  # fallback to --checkpoint arg
-        try:
-            if validator_url:
-                url = validator_url
-            else:
-                metagraph = await get_metagraph(subtensor, NETUID)
-                url = discover_validator_url(metagraph)
-
-            import httpx
-            from huggingface_hub import snapshot_download
-            async with httpx.AsyncClient(timeout=30) as client:
-                state = await get_window_state_v2(url, client=client)
-            if state.checkpoint_repo_id and state.checkpoint_revision:
-                logger.info(
-                    "Validator at %s is on checkpoint %d (%s@%s). "
-                    "Downloading to seed the miner model.",
-                    url, state.checkpoint_n, state.checkpoint_repo_id,
-                    state.checkpoint_revision[:12],
-                )
-                initial_path = snapshot_download(
-                    repo_id=state.checkpoint_repo_id,
-                    revision=state.checkpoint_revision,
-                    allow_patterns=MODEL_SNAPSHOT_ALLOW_PATTERNS,
-                )
-                logger.info("Using initial checkpoint path: %s", initial_path)
-            else:
-                logger.info(
-                    "Validator has no published checkpoint yet — using --checkpoint=%s",
-                    checkpoint,
-                )
-        except Exception as e:
-            logger.warning(
-                "Could not fetch validator checkpoint (%s); falling back to "
-                "--checkpoint=%s",
-                e, checkpoint,
-            )
-
-        # --- Load models from resolved path ---
-        logger.info("Loading models from %s...", initial_path)
-        tokenizer = load_tokenizer(initial_path)
-
-        # Use 2 GPUs when available (vllm on 0, HF proof on 1). Fall back to
-        # sharing GPU 0 for test boxes that only expose one device.
-        proof_device = "cuda:1" if torch.cuda.device_count() >= 2 else "cuda:0"
-
-        vllm_model = load_text_generation_model(
-            initial_path,
-            torch_dtype=torch.bfloat16,
-            attn_implementation=ATTN_IMPLEMENTATION,
-        ).to("cuda:0").eval()
-
-        hf_model = load_text_generation_model(
-            initial_path,
-            torch_dtype=torch.bfloat16,
-            attn_implementation=ATTN_IMPLEMENTATION,
-        ).to(proof_device).eval()
+        if validator_url:
+            url = validator_url
+        else:
+            metagraph = await get_metagraph(subtensor, NETUID)
+            url = discover_validator_url(metagraph)
 
         envs = load_environments(env_names)
         mix = [(n, w) for n, w in ENVIRONMENT_MIX if n in envs]
-        engine = MiningEngine(
-            vllm_model,
-            hf_model,
-            tokenizer,
+
+        runtime_telemetry_enabled = False
+        runtime_fingerprint = None
+
+        engine = OrchestratorEngine(
             wallet,
-            envs=envs,
-            mix=mix,
-            proof_gpu=0 if proof_device == "cuda:0" else 1,
-            validator_url_override=validator_url or None,
+            envs,
+            mix,
+            validator_url=url,
+            runtime_fingerprint=runtime_fingerprint,
+            runtime_telemetry_enabled=runtime_telemetry_enabled,
         )
 
-        # Seed engine's _loaded_checkpoint_path so the first
-        # maybe_pull_checkpoint sees we're already synced (skips redundant reload).
-        if initial_path != checkpoint:
-            engine._loaded_checkpoint_path = initial_path
+        app = create_worker_app(engine)
+        config = uvicorn.Config(
+            app,
+            host=worker_bind_host,
+            port=worker_bind_port,
+            log_level=log_level.lower(),
+        )
+        server = uvicorn.Server(config)
 
-        logger.info("Miner ready. Entering main loop.")
+        poll_task = asyncio.create_task(engine.run_validator_poll_loop())
         try:
-            await engine.mine_window(subtensor, 0, use_drand=use_drand)
+            await server.serve()
         except KeyboardInterrupt:
-            logger.info("Miner interrupted by user")
-        except Exception as e:
-            logger.error("Mining loop crashed: %s", e, exc_info=True)
-            raise
+            logger.info("Orchestrator interrupted by user")
+        finally:
+            poll_task.cancel()
+            try:
+                await poll_task
+            except asyncio.CancelledError:
+                pass
 
     asyncio.run(_run())
+
+
+@app.command(name="mine", hidden=True)
+def mine_deprecated():
+    """Deprecated — use ``reliquary orchestrate`` instead."""
+    typer.echo(
+        "The ``reliquary mine`` command has been renamed to "
+        "``reliquary orchestrate``. GPU generation now runs in the "
+        "standalone worker process.",
+        err=True,
+    )
+    raise typer.Exit(1)
 
 
 @app.command()
